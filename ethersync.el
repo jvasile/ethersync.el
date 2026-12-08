@@ -1479,7 +1479,7 @@ Sets `ethersync--TextDocumentIdentifier-uri' (which see) as a side effect."
 (defun ethersync--signal-edit ()
   "Send edit to server."
   (ethersync--track-changes-fetch ethersync--track-changes)
-  (jsonrpc--call-deferred server))
+  (jsonrpc--call-deferred (ethersync--current-server-or-lose)))
 
 (defun ethersync--signal-open ()
   "Send open to server."
@@ -1489,7 +1489,8 @@ Sets `ethersync--TextDocumentIdentifier-uri' (which see) as a side effect."
   (ethersync--TextDocumentIdentifier)
   (jsonrpc-notify
    (ethersync--current-server-or-lose)
-   :open `(:uri ,(ethersync--TextDocumentIdentifier))))
+   :open `(:uri ,(ethersync--TextDocumentIdentifier)
+           :content ,(buffer-substring-no-properties (point-min) (point-max)))))
 
 (defun ethersync--signal-close ()
   "Send close to server."
