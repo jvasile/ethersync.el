@@ -1,16 +1,29 @@
-# Cross-editor test: Emacs plugin vs Nvim plugin
+# Cross-editor tests: Emacs plugin vs Nvim plugin, and self-tests
 
-Runs one Teamtype daemon on a temp dir, opens the same file in
-terminal Emacs (`emacs/ethersync.el`) and terminal Nvim
-(`nvim/` plugin) inside tmux, drives edits from both sides,
-and checks convergence.
+- `emacs_nvim.sh`: one `teamtype share` daemon on dir A plus one
+  `teamtype join` daemon on dir B, terminal Emacs
+  (`emacs/ethersync.el`) on A plus terminal Nvim (`nvim/` plugin) on B.
+  The peers use separate on-disk dirs synced only via share/join, so
+  they can only converge through the editor protocol. See below for
+  what it checks.
+- `emacs_emacs.sh`: same harness with two terminal Emacs peers
+  (dir A and dir B).
+  Passes 14/14, including the concurrent-edits race check
+  (byte-identical dumps). Same-editor races converge in both plugins;
+  the one remaining `emacs_nvim.sh` race diff only appears
+  cross-editor.
+- The Nvim<->Nvim counterpart lives in `nvim/tests/` and passes 15/15.
 
 ## Run
 
 ```sh
 ./emacs/tests/emacs_nvim.sh
 ./emacs/tests/emacs_nvim.sh --keep   # leave tmux session and temp dir for inspection
+./emacs/tests/emacs_emacs.sh
 ```
+
+Requires: `teamtype`, `emacs`, `nvim`, `tmux`. The `emacs_emacs.sh`
+suite needs only `teamtype`, `emacs`, `tmux`.
 
 Requires: `teamtype`, `emacs`, `nvim`, `tmux`.
 
@@ -35,10 +48,29 @@ Fixed and verified by this harness:
   counter, reset on `open`, incremented when applying daemon edits,
   sent as `revision` -- mirroring the Nvim plugin's `daemon_revision`.
 
-Remaining failure: the concurrent-edits race check. After simultaneous
-typing at the same buffer position, the two buffers differ (duplicated
-lines on the Nvim side), suggesting a position-transformation problem
-on concurrent edits. Under investigation.
+Remaining failure: the concurrent-edits race check. Root causes found
+and fixed along the way:
+
+- The Emacs plugin echoed every received daemon edit back to the
+  daemon (duplicating content for all peers, e.g. `NVIM-LINENVIM-LINE`
+  on disk). `ethersync--daemon-edit` never suppresses anything because
+  `track-changes-fetch` runs after the change hooks, always outside the
+  flag's extent. Fixed: flush pending local edits, then apply, then
+  synchronously consume the applied records while the flag is set;
+  count only sent edits in `ethersync--versioned-identifier`. (Binding
+  `inhibit-modification-hooks` instead was tried and reverted: the
+  unrecorded change trips track-changes' out-of-sync tripwire
+  `before = 'error`, which permanently stops all sending.)
+- With echo fixed, the Emacs side converges byte-for-byte with the
+  daemon's on-disk state. The Nvim<->Nvim suite (`nvim/tests/`)
+  converges including its own race check, and the Emacs<->Emacs race
+  here also converges once the harness polls for quiescence (sync
+  across the share/join relay takes longer than same-daemon sync).
+  The one remaining `emacs_nvim.sh` race diff is stable across 30+s
+  of polling: one spurious trailing blank line on the Nvim side when
+  applying the peer-typed trailing newline at end-of-buffer. Same-
+  editor races converge on both sides, so it involves the
+  cross-editor op shape, not either plugin's same-side logic.
 
 The Nvim plugin has a separate defect exposed by `:TeamtypeInfo` when a
 peer cursor is known: `nvim/lua/teamtype/cursor.lua` `list_cursors`
@@ -64,7 +96,8 @@ plus the on-disk daemon state.
 
 ## Files
 
-- `emacs/tests/emacs_nvim.sh` - the harness (executable).
+- `emacs/tests/emacs_nvim.sh` - the cross-editor harness (executable).
+- `emacs/tests/emacs_emacs.sh` - the Emacs self-test harness (executable).
 - `emacs/tests/emacs_init.el` - minimal Emacs init: loads `ethersync.el`,
   auto-connects files under `$TESTDIR`, suppresses on-disk-change
   prompts the way the Nvim plugin does.

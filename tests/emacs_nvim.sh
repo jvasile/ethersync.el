@@ -13,20 +13,25 @@ for bin in teamtype emacs nvim tmux; do
   command -v "$bin" >/dev/null || { echo "FAIL: missing $bin"; exit 1; }
 done
 
-# WORKDIR holds logs/dumps (outside the shared dir so the daemon watcher ignores them).
+# WORKDIR holds the two peer dirs plus logs/dumps (outside the shared
+# dirs so the daemon watchers ignore them). The peers use separate
+# on-disk dirs synced only via share/join, so they can only converge
+# through the editor protocol.
 WORKDIR="$(mktemp -d /tmp/teamtype-emacs-nvim-XXXXXX)"
-TESTDIR="$WORKDIR/shared"
-mkdir -p "$TESTDIR"
-export TESTDIR EMACS_PLUGIN_DIR
+DIRA="$WORKDIR/a"; DIRB="$WORKDIR/b"
+mkdir -p "$DIRA" "$DIRB"
+export DIRA DIRB EMACS_PLUGIN_DIR
 SESSION="tt-en-$(basename "$WORKDIR")"
-DAEMON_LOG="$WORKDIR/daemon.log"
+SHARE_LOG="$WORKDIR/share.log"
+JOIN_LOG="$WORKDIR/join.log"
 NVIM_DUMP="$WORKDIR/nvim_dump.txt"
 EMACS_DUMP="$WORKDIR/emacs_dump.txt"
+SHARE_PID=""; JOIN_PID=""
 PASS=0; FAIL=0
 pass() { PASS=$((PASS+1)); echo "PASS: $1"; }
 fail() { FAIL=$((FAIL+1)); echo "FAIL: $1"; }
 cleanup() {
-  kill "$DAEMON_PID" 2>/dev/null
+  kill "$SHARE_PID" "$JOIN_PID" 2>/dev/null
   [ "$KEEP" = 1 ] && { echo "KEEP: session $SESSION dir $WORKDIR"; return; }
   tmux kill-session -t "$SESSION" 2>/dev/null
   rm -rf "$WORKDIR"
@@ -44,26 +49,40 @@ wait_for() { # <desc> <timeout_s> <command...>
 }
 pane_contains() { tmux capture-pane -t "$1" -p 2>/dev/null | grep -qiF "$2"; }
 
-# 1. Fixture: only the test file lives in the shared dir.
-printf 'line one\nline two\n' > "$TESTDIR/file.txt"
+# 1. Fixture only in dir A; dir B is populated by `teamtype join`.
+printf 'line one\nline two\n' > "$DIRA/file.txt"
 
-# 2. Init daemon state non-interactively (first share prompts y/N), then start daemon.
-printf 'y\n' | teamtype share --no-join-code --directory "$TESTDIR" >"$DAEMON_LOG" 2>&1 &
-sleep 3; pkill -f "teamtype share.*$TESTDIR" 2>/dev/null; sleep 1
-[ -d "$TESTDIR/.teamtype" ] && pass "daemon init created .teamtype/" || fail "daemon init created .teamtype/"
-teamtype share --no-join-code --directory "$TESTDIR" >>"$DAEMON_LOG" 2>&1 &
-DAEMON_PID=$!
-wait_for "daemon socket" 15 test -S "$TESTDIR/.teamtype/socket" \
-  && pass "daemon socket appears" || fail "daemon socket appears"
+# 2. Share daemon on A prints a join code; join daemon on B connects to it.
+printf 'y\n' | teamtype share --directory "$DIRA" >"$SHARE_LOG" 2>&1 &
+SHARE_PID=$!
+if wait_for "join code" 30 grep -q "teamtype join " "$SHARE_LOG"; then
+  pass "share daemon prints join code"
+else
+  fail "share daemon prints join code"
+fi
+JOIN_CODE="$(grep -ao 'teamtype join [0-9a-z-]*' "$SHARE_LOG" 2>/dev/null | tail -1 | awk '{print $3}')"
+if [ -z "$JOIN_CODE" ]; then
+  fail "parsed join code"
+else
+  pass "parsed join code"
+  printf 'y\n' | teamtype join "$JOIN_CODE" --directory "$DIRB" >"$JOIN_LOG" 2>&1 &
+  JOIN_PID=$!
+fi
+wait_for "dir A socket" 15 test -S "$DIRA/.teamtype/socket" \
+  && pass "dir A daemon socket appears" || fail "dir A daemon socket appears"
+wait_for "dir B socket" 90 test -S "$DIRB/.teamtype/socket" \
+  && pass "dir B daemon socket appears" || fail "dir B daemon socket appears"
+wait_for "dir B file" 90 test -f "$DIRB/file.txt" \
+  && pass "join populates dir B" || fail "join populates dir B"
 
-# 3. tmux with terminal emacs + terminal nvim on the same file.
+# 3. tmux with terminal emacs (dir A) + terminal nvim (dir B).
 # NOTE: do not hardcode window indexes; tmux may set base-index 1.
 EMACS_PANE="$(tmux new-session -d -P -F '#{pane_id}' -s "$SESSION" -x 200 -y 50 \
-  env TESTDIR="$TESTDIR" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" \
-      emacs -nw -Q -l "$SCRIPT_DIR/emacs_init.el" "$TESTDIR/file.txt")"
+  env TESTDIR="$DIRA" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" \
+      emacs -nw -Q -l "$SCRIPT_DIR/emacs_init.el" "$DIRA/file.txt")"
 NVIM_PANE="$(tmux split-window -h -P -F '#{pane_id}' -t "$SESSION" \
-  env TESTDIR="$TESTDIR" TEAMTYPE_BINARY=teamtype \
-      nvim --clean -u "$SCRIPT_DIR/nvim_init.lua" "$TESTDIR/file.txt")"
+  env TESTDIR="$DIRB" TEAMTYPE_BINARY=teamtype \
+      nvim --clean -u "$SCRIPT_DIR/nvim_init.lua" "$DIRB/file.txt")"
 if wait_for "emacs shows file" 30 pane_contains "$EMACS_PANE" "line one"; then
   pass "emacs shows initial content"
 else
@@ -139,9 +158,20 @@ if ! wait_for "buffer dumps" 15 test -f "$NVIM_DUMP" -a -f "$EMACS_DUMP"; then
   dump_nvim; dump_emacs
   wait_for "buffer dumps" 15 test -f "$NVIM_DUMP" -a -f "$EMACS_DUMP"
 fi
+# Convergence across daemons (share/join relay) takes longer than
+# same-daemon sync: poll dumps until they agree or time runs out.
+converged=0
+for _ in 1 2 3 4 5 6; do
+  if [ -f "$NVIM_DUMP" ] && [ -f "$EMACS_DUMP" ] \
+    && diff -q "$NVIM_DUMP" "$EMACS_DUMP" >/dev/null; then
+    converged=1; break
+  fi
+  sleep 5
+  dump_nvim; dump_emacs
+done
 if [ -f "$NVIM_DUMP" ] && [ -f "$EMACS_DUMP" ]; then
   pass "both buffers dumped for comparison"
-  if diff -q "$NVIM_DUMP" "$EMACS_DUMP" >/dev/null; then
+  if [ "$converged" = 1 ]; then
     pass "concurrent edits converge (dumps identical)"
   else
     fail "concurrent edits converge (dumps differ)"; diff "$NVIM_DUMP" "$EMACS_DUMP" | head -n 20
@@ -167,20 +197,22 @@ else
   fi
 fi
 
-# 8. On-disk daemon state has both sides' lines (sync reached disk).
-if grep -q "NVIM-LINE" "$TESTDIR/file.txt" && grep -q "EMACS-LINE" "$TESTDIR/file.txt"; then
-  pass "daemon file contains both edits"
+# 8. Both on-disk dirs agree and contain both sides' lines (sync reached disk).
+if grep -q "NVIM-LINE" "$DIRA/file.txt" && grep -q "NVIM-LINE" "$DIRB/file.txt" \
+  && grep -q "EMACS-LINE" "$DIRA/file.txt" && grep -q "EMACS-LINE" "$DIRB/file.txt" \
+  && diff -q "$DIRA/file.txt" "$DIRB/file.txt" >/dev/null; then
+  pass "both dirs contain both edits and agree"
 else
-  fail "daemon file contains both edits"
+  fail "both dirs contain both edits and agree"
 fi
 
-# 9. Daemon accepted all messages (no malformed-request drops).
-if grep -q "did not match any variant" "$DAEMON_LOG"; then
-  fail "daemon rejected a message (see daemon log Invalid request)"
+# 9. Daemons accepted all messages (no malformed-request drops).
+if grep -q "did not match any variant" "$SHARE_LOG" "$JOIN_LOG" 2>/dev/null; then
+  fail "daemon rejected a message (see daemon logs)"
 else
-  pass "daemon accepted all messages"
+  pass "daemons accepted all messages"
 fi
-if grep -q "disconnected" "$DAEMON_LOG"; then
+if grep -q "disconnected" "$SHARE_LOG" "$JOIN_LOG" 2>/dev/null; then
   fail "both editors stayed connected"
 else
   pass "both editors stayed connected"
@@ -188,6 +220,7 @@ fi
 
 echo "---"
 echo "RESULT: $PASS passed, $FAIL failed"
-echo "daemon log: $DAEMON_LOG"
+echo "share log: $SHARE_LOG"
+echo "join log: $JOIN_LOG"
 [ "$FAIL" -gt 0 ] && exit 1
 exit 0
