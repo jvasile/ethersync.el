@@ -16,22 +16,29 @@ Requires: `teamtype`, `emacs`, `nvim`, `tmux`.
 
 ## Known failures (plugin bugs, not harness bugs)
 
-As of 2026-12-08 the run ends 6 passed / 7 failed. All propagation
-failures trace to one root cause, visible in the daemon log:
+As of 2026-12-08 the run ends 12 passed / 1 failed.
 
-    Error for JSON-RPC request: ... "Invalid request: data did not match
-    any variant of untagged enum IncomingMessage" ...
-    Editor #1 disconnected.
+Fixed and verified by this harness:
 
-The Emacs plugin's `open` notification (`emacs/ethersync.el`,
-`ethersync--signal-open`) sends only `(:uri ...)` while the daemon
-expects `content` as well (compare `nvim/lua/teamtype.lua:242`,
-`{uri, content}`). The daemon rejects the message and drops the Emacs
-client, so no edit flows in either direction afterwards.
+- The Emacs plugin's `open` notification (`emacs/ethersync.el`,
+  `ethersync--signal-open`) sent only `(:uri ...)` while the daemon
+  expects `content` as well (compare `nvim/lua/teamtype.lua:242`,
+  `{uri, content}`). The daemon rejected the message and dropped the
+  Emacs client. Fixed: send buffer content in `open`.
+- `ethersync--signal-edit` called `(jsonrpc--call-deferred server)`
+  with `server` unbound, so Emacs edits raised void-variable instead
+  of being sent. Fixed: bind the current server.
+- Emacs sent its own edit counter as `revision` (first edit: 1) while
+  the daemon expects the count of daemon edits seen (first edit: 0)
+  and silently ignores mismatched edits (verified with a raw
+  JSON-RPC probe). Fixed: new buffer-local `ethersync--daemon-revision`
+  counter, reset on `open`, incremented when applying daemon edits,
+  sent as `revision` -- mirroring the Nvim plugin's `daemon_revision`.
 
-Secondary defect in the same file: `ethersync--signal-edit` calls
-`(jsonrpc--call-deferred server)` with `server` unbound, so Emacs
-edits raise void-variable instead of being sent.
+Remaining failure: the concurrent-edits race check. After simultaneous
+typing at the same buffer position, the two buffers differ (duplicated
+lines on the Nvim side), suggesting a position-transformation problem
+on concurrent edits. Under investigation.
 
 The Nvim plugin has a separate defect exposed by `:TeamtypeInfo` when a
 peer cursor is known: `nvim/lua/teamtype/cursor.lua` `list_cursors`

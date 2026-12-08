@@ -1284,7 +1284,8 @@ If SILENT, don't echo progress in mode-line."
   (let* ((server (ethersync--current-server-or-lose))
          (buffer (map-elt (ethersync--path-to-buffer server) (ethersync-uri-to-path uri))))
     (with-current-buffer buffer
-      (ethersync--apply-text-edits delta revision))))
+      (ethersync--apply-text-edits delta revision)
+      (cl-incf ethersync--daemon-revision))))
 
 (cl-defmethod ethersync-handle-notification
   (_server method &key &allow-other-keys)
@@ -1408,6 +1409,11 @@ expensive cached value of `file-truename'.")
 
 (defvar-local ethersync--versioned-identifier 0)
 
+(defvar-local ethersync--daemon-revision 0
+  "Number of daemon edits applied to current buffer.
+Sent as `revision' in `edit' notifications, mirroring the Nvim
+plugin's `daemon_revision'.")
+
 (cl-defmethod jsonrpc-connection-ready-p ((_server ethersync-server) _what)
   "Tell if SERVER is ready for WHAT in current buffer."
   (and (cl-call-next-method) (not ethersync--recent-changes)))
@@ -1436,7 +1442,7 @@ expensive cached value of `file-truename'.")
              (ethersync--current-server-or-lose)
              :edit
              `(:uri ,(ethersync--TextDocumentIdentifier)
-               :revision ,ethersync--versioned-identifier
+               :revision ,ethersync--daemon-revision
                :delta [(:range (:start ,begin :end ,end)
                         :replacement ,replacement)]))))))))
 
@@ -1485,6 +1491,7 @@ Sets `ethersync--TextDocumentIdentifier-uri' (which see) as a side effect."
   "Send open to server."
   (setq ethersync--recent-changes nil
         ethersync--versioned-identifier 0
+        ethersync--daemon-revision 0
         ethersync--TextDocumentIdentifier-cache nil)
   (ethersync--TextDocumentIdentifier)
   (jsonrpc-notify
