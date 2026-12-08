@@ -1246,6 +1246,10 @@ If SILENT, don't echo progress in mode-line."
                         (current-buffer) version ethersync--versioned-identifier))
   (condition-case err
       (progn
+        ;; Flush pending local edits first: they are concurrent with
+        ;; the incoming daemon edits and must be sent before those
+        ;; are applied.
+        (ethersync--track-changes-fetch ethersync--track-changes)
         (setq ethersync--daemon-edit t)
         (atomic-change-group
           (let* ((change-group (prepare-change-group))
@@ -1273,7 +1277,13 @@ If SILENT, don't echo progress in mode-line."
                           (reverse edits)))
             (undo-amalgamate-change-group change-group)
             (when reporter
-              (progress-reporter-done reporter)))))
+              (progress-reporter-done reporter))))
+        ;; Consume the records of the edits just applied, while
+        ;; `ethersync--daemon-edit' is still set so they are discarded
+        ;; rather than echoed back to the daemon.  A later async fetch
+        ;; must not see them: re-sending them would duplicate content
+        ;; for all peers.
+        (ethersync--track-changes-fetch ethersync--track-changes))
     ;;catch errors to make sure we always reset ethersync--daemon-edit
     (error nil))
   (setq ethersync--daemon-edit nil))
@@ -1428,12 +1438,15 @@ plugin's `daemon_revision'.")
 (defun ethersync--track-changes-fetch (id)
   (track-changes-fetch
    id (lambda (beg end before)
-        (cl-incf ethersync--versioned-identifier)
         (message "tcf: %s" ethersync--daemon-edit)
         (cond
          ((eq ethersync--recent-changes :emacs-messup) nil)
          ((eq before 'error) (setf ethersync--recent-changes :emacs-messup))
          ((not ethersync--daemon-edit)
+          ;; Count only edits actually sent, mirroring the Nvim
+          ;; plugin's `editor_revision'.  The daemon numbers its own
+          ;; edits by this count.
+          (cl-incf ethersync--versioned-identifier)
           (let ((begin (ethersync--pos-to-lsp-position beg))
                 (end (ethersync--virtual-pos-to-lsp-position beg before))
                 (replacement (buffer-substring-no-properties beg end)))
