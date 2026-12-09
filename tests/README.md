@@ -25,7 +25,40 @@
 Requires: `teamtype`, `emacs`, `nvim`, `tmux`. The `emacs_emacs.sh`
 suite needs only `teamtype`, `emacs`, `tmux`.
 
-Requires: `teamtype`, `emacs`, `nvim`, `tmux`.
+## Unit tests (no daemon)
+
+`test_apply_edits.sh` runs six headless cases against
+`ethersync--apply-text-edits`, judging each result against file
+semantics. The six cases mirror `nvim/tests/test_apply_edits.lua`
+case-for-case so both plugins are held to the same expectations.
+Currently 6/6 pass. (The first run of this test caught a real bug in
+the echo-suppression fix: the synchronous flush/discard fetches
+assert-failed on buffers with no registered tracker, silently
+no-opping every apply. Fetches are now skipped when no tracker is
+registered.)
+
+## What it checks (same 17 checks in all three suites)
+
+1. Share daemon prints join code.
+2. Parsed join code.
+3. Dir A daemon socket appears.
+4. Dir B daemon socket appears.
+5. Join populates dir B.
+6. Peer A shows initial content.
+7. Peer B shows initial content.
+8. Peer A ready (managed mode / daemon connection).
+9. Peer B ready (managed mode / daemon connection).
+10. Peer A edit propagates to peer B (top insert `PEER-A-LINE`).
+11. Peer B edit propagates to peer A (bottom append `PEER-B-LINE`).
+12. Both buffers dumped for comparison.
+13. Concurrent edits converge (dumps identical; quiescence polling).
+14. Peer B observes peer A's cursor.
+15. Both on-disk dirs contain both edits and agree.
+16. Daemons accepted all messages.
+17. Both editors stayed connected.
+
+Buffer contents are dumped without using `:w` (disabled by the Nvim
+plugin) via `writefile()` in Nvim and `write-region` in Emacs.
 
 ## Known failures (plugin bugs, not harness bugs)
 
@@ -76,23 +109,16 @@ The Nvim plugin has a separate defect exposed by `:TeamtypeInfo` when a
 peer cursor is known: `nvim/lua/teamtype/cursor.lua` `list_cursors`
 signals `attempt to concatenate a userdata value`.
 
-## What it checks
+## Diagnostics
 
-1. Daemon starts, `.teamtype/socket` appears.
-2. Nvim connects (`Connected to Teamtype daemon!`).
-3. Emacs connects (`Connected!` in `*Messages*` / mode line).
-4. Initial `open` content matches on both sides.
-5. Nvim edit propagates to Emacs.
-6. Emacs edit propagates to Nvim.
-7. Concurrent edits from both sides converge (race check).
-8. Remote cursor is received (Nvim `:TeamtypeInfo` lists a cursor,
-   or Emacs `*Messages*` shows `Received cursor`).
-9. Buffers match byte-for-byte at the end (dump comparison).
-10. Daemon accepts all messages; both editors stay connected.
-
-Buffer contents are dumped without using `:w` (disabled by the Nvim
-plugin) via `writefile()` in Nvim and `write-region` in Emacs,
-plus the on-disk daemon state.
+The plugin has built-in logging controlled by `ethersync-verbosity`
+(0 errors only, 1 also connections and revision mismatches, 2 also
+every edit and cursor message sent and received with revisions,
+deltas, and buffer md5s before/after apply). `ethersync-log-file`,
+when set, receives the same lines in a file the harness collects.
+The test init sets verbosity 2 and points the log at a per-run,
+per-peer file. On a race failure the harness prints the relevant
+send/apply/mismatch lines from that log.
 
 ## Files
 
@@ -102,3 +128,6 @@ plus the on-disk daemon state.
   auto-connects files under `$TESTDIR`, suppresses on-disk-change
   prompts the way the Nvim plugin does.
 - `emacs/tests/nvim_init.lua` - minimal Nvim init: adds `nvim/` to runtime path.
+- `emacs/tests/test_apply_edits.sh` + `test_apply_edits.el` - headless
+  trailing-newline unit tests for `ethersync--apply-text-edits` (exit 1
+  on failure).

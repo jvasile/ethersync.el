@@ -75,13 +75,14 @@ wait_for "dir B socket" 90 test -S "$DIRB/.teamtype/socket" \
 wait_for "dir B file" 90 test -f "$DIRB/file.txt" \
   && pass "join populates dir B" || fail "join populates dir B"
 
-# 3. tmux with two terminal emacses, one per dir.
+# 3. tmux with two terminal peers, one per dir (emacs/emacs).
 # NOTE: do not hardcode window indexes; tmux may set base-index 1.
+EMACS_LOG_A="$WORKDIR/emacs_a.log"; EMACS_LOG_B="$WORKDIR/emacs_b.log"
 PEER_A="$(tmux new-session -d -P -F '#{pane_id}' -s "$SESSION" -x 200 -y 50 \
-  env TESTDIR="$DIRA" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" \
+  env TESTDIR="$DIRA" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" EMACS_LOG="$EMACS_LOG_A" \
       emacs -nw -Q -l "$SCRIPT_DIR/emacs_init.el" "$DIRA/file.txt")"
 PEER_B="$(tmux split-window -h -P -F '#{pane_id}' -t "$SESSION" \
-  env TESTDIR="$DIRB" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" \
+  env TESTDIR="$DIRB" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" EMACS_LOG="$EMACS_LOG_B" \
       emacs -nw -Q -l "$SCRIPT_DIR/emacs_init.el" "$DIRB/file.txt")"
 if wait_for "peer A shows file" 30 pane_contains "$PEER_A" "line one"; then
   pass "peer A shows initial content"
@@ -131,7 +132,9 @@ else
   fail "peer B edit propagates to peer A"
 fi
 
-# 6. Race: both sides type at once, then buffers must converge byte-for-byte.
+# 6. Race: both sides type at end of buffer at once, then buffers must
+# converge byte-for-byte. Both sides append a trailing-newline line,
+# the shape under investigation (see README).
 tmux send-keys -t "$PEER_A" Escape; sleep 0.3
 tmux send-keys -t "$PEER_A" ">"; sleep 0.3
 tmux send-keys -t "$PEER_B" Escape; sleep 0.3
@@ -172,12 +175,16 @@ if [ -f "$DUMP_A" ] && [ -f "$DUMP_B" ]; then
     pass "concurrent edits converge (dumps identical)"
   else
     fail "concurrent edits converge (dumps differ)"; diff "$DUMP_A" "$DUMP_B" | head -n 20
+    echo "--- plugin logs: mismatches and race edits (peer A) ---"
+    grep -aE "mismatch|applied edit|send edit" "$EMACS_LOG_A" 2>/dev/null | tail -n 12
+    echo "--- plugin logs: mismatches and race edits (peer B) ---"
+    grep -aE "mismatch|applied edit|send edit" "$EMACS_LOG_B" 2>/dev/null | tail -n 12
   fi
 else
   fail "both buffers dumped for comparison"
 fi
 
-# 7. Cursor visibility: move peer A, peer B should log receiving it.
+# 7. Cursor visibility: move peer A, peer B should observe it.
 # C-n moves down one line, which fires the cursor notification.
 tmux send-keys -t "$PEER_A" Escape
 sleep 0.3
@@ -189,9 +196,9 @@ sleep 0.5
 tmux send-keys -t "$PEER_B" "*Messages*" Enter
 sleep 1
 if tmux capture-pane -t "$PEER_B" -p | grep -qi "Received cursor"; then
-  pass "peer B logs received cursor"
+  pass "peer B observes peer A's cursor"
 else
-  fail "peer B logs received cursor"
+  fail "peer B observes peer A's cursor"
 fi
 
 # 8. Both on-disk dirs agree and contain both sides' lines (sync reached disk).
@@ -219,5 +226,7 @@ echo "---"
 echo "RESULT: $PASS passed, $FAIL failed"
 echo "share log: $SHARE_LOG"
 echo "join log: $JOIN_LOG"
+echo "emacs plugin log A: $EMACS_LOG_A"
+echo "emacs plugin log B: $EMACS_LOG_B"
 [ "$FAIL" -gt 0 ] && exit 1
 exit 0

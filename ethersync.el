@@ -762,6 +762,8 @@ This docstring appeases checkdoc, that's all."
                (setf (ethersync--inhibit-autoreconnect server)
                      (null ethersync-autoreconnect)))))))
     (run-hook-with-args 'ethersync-connect-hook server)
+    (ethersync--log 1 "connected: server managing project `%s'"
+                    (ethersync-project-nickname server))
     (ethersync--message
      "Connected! Server `%s' now managing buffers in project `%s'."
      (jsonrpc-name server)
@@ -782,6 +784,44 @@ This docstring appeases checkdoc, that's all."
   (apply #'ethersync--message (concat "(warning) " format) args)
   (let ((warning-minimum-level :error))
     (display-warning 'ethersync (apply #'format format args) :warning)))
+
+(defcustom ethersync-verbosity 1
+  "Verbosity of Ethersync's logging, 0 being the quietest.
+Level 0 logs only errors.  Level 1 also logs connections and
+revision mismatches.  Level 2 also logs every edit and cursor
+message sent and received."
+  :type '(choice (const :tag "Errors only" 0)
+                 (const :tag "Connections and revisions" 1)
+                 (const :tag "Every protocol message" 2))
+  :group 'ethersync)
+
+(defcustom ethersync-log-file nil
+  "If non-nil, append Ethersync's log lines to this file.
+Unlike the log buffer, a file survives the editor and is easy to
+collect from automated tests."
+  :type '(choice (const :tag "No log file" nil)
+                 (file :tag "Log file"))
+  :group 'ethersync)
+
+(defconst ethersync-log-buffer-name "*ethersync-log*"
+  "Name of the buffer `ethersync--log' records to.")
+
+(defun ethersync--log (level format &rest args)
+  "Log a message at verbosity LEVEL, formatted from FORMAT and ARGS.
+Always records in `ethersync-log-buffer-name'.  Appends to
+`ethersync-log-file' when set; file failures are silently ignored
+so logging can never break editing."
+  (when (<= level ethersync-verbosity)
+    (let ((line (concat (format-time-string "[%H:%M:%S] ")
+                        (apply #'format format args))))
+      (with-current-buffer (get-buffer-create ethersync-log-buffer-name)
+        (goto-char (point-max))
+        (insert line "\n"))
+      (when ethersync-log-file
+        (ignore-errors
+          (let ((inhibit-message t))
+            (write-region (concat line "\n") nil
+                          ethersync-log-file 'append)))))))
 
 (defalias 'ethersync--bol
   (if (fboundp 'pos-bol) #'pos-bol
@@ -1030,6 +1070,8 @@ Use `ethersync-managed-p' to determine if current buffer is managed.")
        :cursor
        `(:uri ,(ethersync--TextDocumentIdentifier)
          :ranges [(:start ,lsp-pos :end ,lsp-pos)]))
+      (ethersync--log 2 "send cursor uri=%s pos=%S"
+                       (ethersync--TextDocumentIdentifier) lsp-pos)
       (setq ethersync--recent-changes nil)
       (jsonrpc--call-deferred server))
     (setq ethersync-last-post-command-position (point))))
@@ -1243,13 +1285,18 @@ If SILENT, don't echo progress in mode-line."
   (unless edits (cl-return-from ethersync--apply-text-edits))
   (unless (or (not version) (equal version ethersync--versioned-identifier))
     (ethersync--message "Edits on `%s' require version %d, you have %d"
-                        (current-buffer) version ethersync--versioned-identifier))
+                        (current-buffer) version ethersync--versioned-identifier)
+    (ethersync--log 1 "version mismatch on `%s': daemon says %s, have editor=%d daemon=%d"
+                    (current-buffer) version ethersync--versioned-identifier
+                    ethersync--daemon-revision))
   (condition-case err
       (progn
         ;; Flush pending local edits first: they are concurrent with
         ;; the incoming daemon edits and must be sent before those
-        ;; are applied.
-        (ethersync--track-changes-fetch ethersync--track-changes)
+        ;; are applied.  Skip when no tracker is registered (e.g. in
+        ;; batch tests); there is nothing to flush then.
+        (when ethersync--track-changes
+          (ethersync--track-changes-fetch ethersync--track-changes))
         (setq ethersync--daemon-edit t)
         (atomic-change-group
           (let* ((change-group (prepare-change-group))
@@ -1261,17 +1308,29 @@ If SILENT, don't echo progress in mode-line."
                               0 howmany)))
                  (done 0))
             (mapc (pcase-lambda (`(,newText ,beg . ,end))
-                    (let ((source (current-buffer)))
-                      (with-temp-buffer
-                        (insert newText)
-                        (let ((temp (current-buffer)))
-                          (with-current-buffer source
-                            (save-excursion
-                              (save-restriction
-                                (narrow-to-region beg end)
-                                (replace-buffer-contents temp)))
-                            (when reporter
-                              (progress-reporter-update reporter (cl-incf done))))))))
+                    (if (and (markerp beg) (markerp end)
+                             (= (marker-position beg) (marker-position end)))
+                        ;; Pure insertion: splice exactly at the
+                        ;; marker.  The diff-based replace path below
+                        ;; misplaces lone trailing newlines (its
+                        ;; placement drifts to end of line), which
+                        ;; diverges from peers applying the same op.
+                        (save-excursion
+                          (goto-char beg)
+                          (insert newText)
+                          (when reporter
+                            (progress-reporter-update reporter (cl-incf done))))
+                      (let ((source (current-buffer)))
+                        (with-temp-buffer
+                          (insert newText)
+                          (let ((temp (current-buffer)))
+                            (with-current-buffer source
+                              (save-excursion
+                                (save-restriction
+                                  (narrow-to-region beg end)
+                                  (replace-buffer-contents temp)))
+                              (when reporter
+                                (progress-reporter-update reporter (cl-incf done)))))))))
                   (mapcar (ethersync--lambda ((Delta) range replacement)
                             (cons replacement (ethersync-range-region range 'markers)))
                           (reverse edits)))
@@ -1282,8 +1341,9 @@ If SILENT, don't echo progress in mode-line."
         ;; `ethersync--daemon-edit' is still set so they are discarded
         ;; rather than echoed back to the daemon.  A later async fetch
         ;; must not see them: re-sending them would duplicate content
-        ;; for all peers.
-        (ethersync--track-changes-fetch ethersync--track-changes))
+        ;; for all peers.  Skip when no tracker is registered.
+        (when ethersync--track-changes
+          (ethersync--track-changes-fetch ethersync--track-changes)))
     ;;catch errors to make sure we always reset ethersync--daemon-edit
     (error nil))
   (setq ethersync--daemon-edit nil))
@@ -1294,8 +1354,16 @@ If SILENT, don't echo progress in mode-line."
   (let* ((server (ethersync--current-server-or-lose))
          (buffer (map-elt (ethersync--path-to-buffer server) (ethersync-uri-to-path uri))))
     (with-current-buffer buffer
-      (ethersync--apply-text-edits delta revision)
-      (cl-incf ethersync--daemon-revision))))
+      (let ((before-chars (- (point-max) (point-min))))
+        (ethersync--log 2 "recv edit uri=%s revision=%s (have editor=%d daemon=%d) delta=%S"
+                        uri revision ethersync--versioned-identifier
+                        ethersync--daemon-revision delta)
+        (ethersync--apply-text-edits delta revision)
+        (cl-incf ethersync--daemon-revision)
+        (ethersync--log 2 "applied edit: chars %d -> %d md5=%s daemon-rev=%d"
+                        before-chars (- (point-max) (point-min))
+                        (secure-hash 'md5 (buffer-string))
+                        ethersync--daemon-revision)))))
 
 (cl-defmethod ethersync-handle-notification
   (_server method &key &allow-other-keys)
@@ -1409,7 +1477,9 @@ Each range should be of the form:
       (remove-overlays (point-min) (point-max) 'ethersync-cursor t)
       (ethersync-draw-cursors name ranges)))
   (ethersync--message "Received cursor (userid=%s, uri=%s, name=%s, ranges=%s)"
-                      userid uri name ranges))
+                      userid uri name ranges)
+  (ethersync--log 2 "recv cursor userid=%s uri=%s name=%s ranges=%S"
+                  userid uri name ranges))
 
 (defvar-local ethersync--TextDocumentIdentifier-cache nil
   "LSP TextDocumentIdentifier-related cached info for current buffer.
@@ -1438,7 +1508,9 @@ plugin's `daemon_revision'.")
 (defun ethersync--track-changes-fetch (id)
   (track-changes-fetch
    id (lambda (beg end before)
-        (message "tcf: %s" ethersync--daemon-edit)
+        (ethersync--log 2 "fetch: daemon-edit=%s beg=%d end=%d before-len=%s"
+                        ethersync--daemon-edit beg end
+                        (if (stringp before) (length before) before))
         (cond
          ((eq ethersync--recent-changes :emacs-messup) nil)
          ((eq before 'error) (setf ethersync--recent-changes :emacs-messup))
@@ -1450,6 +1522,9 @@ plugin's `daemon_revision'.")
           (let ((begin (ethersync--pos-to-lsp-position beg))
                 (end (ethersync--virtual-pos-to-lsp-position beg before))
                 (replacement (buffer-substring-no-properties beg end)))
+            (ethersync--log 2 "send edit uri=%s revision=%d range=(%S . %S) replacement=%S"
+                            (ethersync--TextDocumentIdentifier)
+                            ethersync--daemon-revision begin end replacement)
             (jsonrpc-notify
              ;; server
              (ethersync--current-server-or-lose)
@@ -1510,7 +1585,10 @@ Sets `ethersync--TextDocumentIdentifier-uri' (which see) as a side effect."
   (jsonrpc-notify
    (ethersync--current-server-or-lose)
    :open `(:uri ,(ethersync--TextDocumentIdentifier)
-           :content ,(buffer-substring-no-properties (point-min) (point-max)))))
+           :content ,(buffer-substring-no-properties (point-min) (point-max))))
+  (ethersync--log 1 "open uri=%s content-chars=%d"
+                  (ethersync--TextDocumentIdentifier)
+                  (- (point-max) (point-min))))
 
 (defun ethersync--signal-close ()
   "Send close to server."

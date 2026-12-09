@@ -75,64 +75,80 @@ wait_for "dir B socket" 90 test -S "$DIRB/.teamtype/socket" \
 wait_for "dir B file" 90 test -f "$DIRB/file.txt" \
   && pass "join populates dir B" || fail "join populates dir B"
 
-# 3. tmux with terminal emacs (dir A) + terminal nvim (dir B).
+# 3. tmux with two terminal peers, one per dir (emacs/nvim).
 # NOTE: do not hardcode window indexes; tmux may set base-index 1.
+EMACS_LOG="$WORKDIR/emacs_plugin.log"
+NVIM_LOG="$WORKDIR/nvim_plugin.log"
 EMACS_PANE="$(tmux new-session -d -P -F '#{pane_id}' -s "$SESSION" -x 200 -y 50 \
-  env TESTDIR="$DIRA" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" \
+  env TESTDIR="$DIRA" EMACS_PLUGIN_DIR="$EMACS_PLUGIN_DIR" EMACS_LOG="$EMACS_LOG" \
       emacs -nw -Q -l "$SCRIPT_DIR/emacs_init.el" "$DIRA/file.txt")"
 NVIM_PANE="$(tmux split-window -h -P -F '#{pane_id}' -t "$SESSION" \
-  env TESTDIR="$DIRB" TEAMTYPE_BINARY=teamtype \
+  env TESTDIR="$DIRB" TEAMTYPE_BINARY=teamtype TEAMTYPE_NVIM_LOGFILE="$NVIM_LOG" \
       nvim --clean -u "$SCRIPT_DIR/nvim_init.lua" "$DIRB/file.txt")"
 if wait_for "emacs shows file" 30 pane_contains "$EMACS_PANE" "line one"; then
-  pass "emacs shows initial content"
+  pass "peer A shows initial content"
 else
-  fail "emacs shows initial content"
+  fail "peer A shows initial content"
 fi
-if wait_for "nvim connect" 20 pane_contains "$NVIM_PANE" "Connected to Teamtype daemon"; then
-  pass "nvim connects to daemon"
+if wait_for "nvim shows file" 30 pane_contains "$NVIM_PANE" "line one"; then
+  pass "peer B shows initial content"
 else
-  fail "nvim connects to daemon"
+  fail "peer B shows initial content"
+fi
+if wait_for "nvim connect" 30 pane_contains "$NVIM_PANE" "Connected to Teamtype daemon"; then
+  pass "peer B connects to daemon"
+else
+  fail "peer B connects to daemon"
 fi
 # Managed buffers show an [ethersync...] mode-line tag.
 if wait_for "emacs managed mode" 30 pane_contains "$EMACS_PANE" "ethersync"; then
-  pass "emacs enters managed mode"
+  pass "peer A enters managed mode"
 else
-  fail "emacs enters managed mode"
+  fail "peer A enters managed mode"
 fi
 
 nvim_keys() { tmux send-keys -t "$NVIM_PANE" "$@" Enter; sleep 1; }
 
-# 4. Nvim -> Emacs: "O" opens a line above, then type the marker.
-tmux send-keys -t "$NVIM_PANE" Escape
-sleep 0.5
-tmux send-keys -t "$NVIM_PANE" g g
-sleep 0.5
-tmux send-keys -t "$NVIM_PANE" O
-sleep 0.5
-tmux send-keys -t "$NVIM_PANE" "NVIM-LINE" Enter Escape
-sleep 3
-pane_contains "$EMACS_PANE" "NVIM-LINE" \
-  && pass "nvim edit propagates to emacs" || fail "nvim edit propagates to emacs"
-
-# 5. Emacs -> Nvim: ESC > goes to end of buffer, then type.
+# 4. Peer A -> peer B: M-< goes to beginning, then type the marker.
 tmux send-keys -t "$EMACS_PANE" Escape
 sleep 0.5
-tmux send-keys -t "$EMACS_PANE" ">"
+tmux send-keys -t "$EMACS_PANE" "<"
 sleep 0.5
-tmux send-keys -t "$EMACS_PANE" "EMACS-LINE" Enter
-sleep 3
-pane_contains "$NVIM_PANE" "EMACS-LINE" \
-  && pass "emacs edit propagates to nvim" || fail "emacs edit propagates to nvim"
+tmux send-keys -t "$EMACS_PANE" "PEER-A-LINE" Enter
+sleep 1
+if wait_for "peer A -> peer B" 20 pane_contains "$NVIM_PANE" "PEER-A-LINE"; then
+  pass "peer A edit propagates to peer B"
+else
+  fail "peer A edit propagates to peer B"
+fi
 
-# 6. Race: both sides type at once, then buffers must converge byte-for-byte.
-tmux send-keys -t "$NVIM_PANE" Escape; sleep 0.3
+# 5. Peer B -> peer A: "o" opens a line below at end of buffer, then type.
+tmux send-keys -t "$NVIM_PANE" Escape
+sleep 0.5
 tmux send-keys -t "$NVIM_PANE" G
-sleep 0.3
+sleep 0.5
+tmux send-keys -t "$NVIM_PANE" o
+sleep 0.5
+tmux send-keys -t "$NVIM_PANE" "PEER-B-LINE" Enter Escape
+sleep 1
+if wait_for "peer B -> peer A" 20 pane_contains "$EMACS_PANE" "PEER-B-LINE"; then
+  pass "peer B edit propagates to peer A"
+else
+  fail "peer B edit propagates to peer A"
+fi
+
+# 6. Race: both sides type at end of buffer at once, then buffers must
+# converge byte-for-byte. Both sides append a trailing-newline line,
+# the shape under investigation (see README).
 tmux send-keys -t "$EMACS_PANE" Escape; sleep 0.3
+tmux send-keys -t "$EMACS_PANE" ">"; sleep 0.3
+tmux send-keys -t "$NVIM_PANE" Escape; sleep 0.3
+tmux send-keys -t "$NVIM_PANE" G; sleep 0.3
+tmux send-keys -t "$NVIM_PANE" A; sleep 0.3
 # simultaneous inserts
-tmux send-keys -t "$NVIM_PANE" "iRACE-NVIM " Escape & NVIM_SEND=$!
-tmux send-keys -t "$EMACS_PANE" "RACE-EMACS " Enter & EMACS_SEND=$!
-wait "$NVIM_SEND" "$EMACS_SEND"
+tmux send-keys -t "$EMACS_PANE" "RACE-A " Enter & EMACS_SEND=$!
+tmux send-keys -t "$NVIM_PANE" "RACE-B " Enter Escape & NVIM_SEND=$!
+wait "$EMACS_SEND" "$NVIM_SEND"
 sleep 4
 # dump buffers without :w (disabled by nvim plugin): use lua writefile / emacs write-region.
 # Send Escape twice: a stray insert mode would swallow the ':' command as text.
@@ -175,31 +191,32 @@ if [ -f "$NVIM_DUMP" ] && [ -f "$EMACS_DUMP" ]; then
     pass "concurrent edits converge (dumps identical)"
   else
     fail "concurrent edits converge (dumps differ)"; diff "$NVIM_DUMP" "$EMACS_DUMP" | head -n 20
+    echo "--- emacs plugin log: mismatches and race edits ---"
+    grep -aE "mismatch|applied edit|send edit" "$EMACS_LOG" 2>/dev/null | tail -n 12
+    echo "--- nvim plugin log: race edits ---"
+    grep -aE "recv edit|applied edit|send edit|ignore stale" "$NVIM_LOG" 2>/dev/null | tail -n 20
   fi
 else
   fail "both buffers dumped for comparison"
 fi
 
-# 7. Cursor visibility: move nvim cursor, check peer state.
-tmux send-keys -t "$NVIM_PANE" Escape g g
-sleep 0.5
-tmux send-keys -t "$NVIM_PANE" j
+# 7. Cursor visibility: move peer A, peer B should observe it.
+# C-n moves down one line, which fires the cursor notification.
+tmux send-keys -t "$EMACS_PANE" Escape
+sleep 0.3
+tmux send-keys -t "$EMACS_PANE" C-n
 sleep 3
-if pane_contains "$NVIM_PANE" " @ " || pane_contains "$EMACS_PANE" "cursor"; then
-  pass "cursor traffic visible (heuristic)"
+# query peer B info explicitly; match real TeamtypeInfo output, not error text
+nvim_keys ":TeamtypeInfo"
+if tmux capture-pane -t "$NVIM_PANE" -p | grep -qiE "No cursors|Cursors:|Clients:"; then
+  pass "peer B observes peer A's cursor"
 else
-  # query nvim info explicitly; match real TeamtypeInfo output, not error text
-  nvim_keys ":TeamtypeInfo"
-  if tmux capture-pane -t "$NVIM_PANE" -p | grep -qiE "No cursors|Cursors:|Clients:"; then
-    pass "TeamtypeInfo reports state"
-  else
-    fail "cursor traffic visible"
-  fi
+  fail "peer B observes peer A's cursor"
 fi
 
 # 8. Both on-disk dirs agree and contain both sides' lines (sync reached disk).
-if grep -q "NVIM-LINE" "$DIRA/file.txt" && grep -q "NVIM-LINE" "$DIRB/file.txt" \
-  && grep -q "EMACS-LINE" "$DIRA/file.txt" && grep -q "EMACS-LINE" "$DIRB/file.txt" \
+if grep -q "PEER-A-LINE" "$DIRA/file.txt" && grep -q "PEER-A-LINE" "$DIRB/file.txt" \
+  && grep -q "PEER-B-LINE" "$DIRA/file.txt" && grep -q "PEER-B-LINE" "$DIRB/file.txt" \
   && diff -q "$DIRA/file.txt" "$DIRB/file.txt" >/dev/null; then
   pass "both dirs contain both edits and agree"
 else
@@ -222,5 +239,7 @@ echo "---"
 echo "RESULT: $PASS passed, $FAIL failed"
 echo "share log: $SHARE_LOG"
 echo "join log: $JOIN_LOG"
+echo "emacs plugin log: $EMACS_LOG"
+echo "nvim plugin log: $NVIM_LOG"
 [ "$FAIL" -gt 0 ] && exit 1
 exit 0

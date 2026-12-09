@@ -7,6 +7,10 @@
                                               (file-name-directory load-file-name))))
 (add-to-list 'load-path test-plugin-dir)
 (load (expand-file-name "ethersync.el" test-plugin-dir))
+;; Built-in diagnostics for the test harness: maximum verbosity plus a
+;; log file the harness can collect without touching live buffers.
+(setq ethersync-verbosity 2
+      ethersync-log-file (getenv "EMACS_LOG"))
 ;; Mirror what the Nvim plugin does (autoread off, FileChangedShell no-op):
 ;; the daemon writes converged state to disk, so on-disk change prompts
 ;; must not block editing.  (The plugin itself does not handle this yet.)
